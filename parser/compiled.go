@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/antlr4-go/antlr/v4"
 	"github.com/blang/semver/v4"
@@ -287,7 +288,8 @@ func (n *compareNode) listValue() Operand {
 // It applies only when nothing is pending in the evaluation state (no stale
 // operand, no earlier error) and the left operand passes the same type check;
 // otherwise it reports false and the regular linear path runs, producing the
-// original errors and debug errors.
+// original errors and debug errors. A string left operand that fails the type
+// check is answered here too (see setBadLeft), without expanding the list.
 func (n *compareNode) setIN(st *evalState) (bool, bool) {
 	if n.opType != JsonQueryParserIN || n.listErr != nil || n.version != nil || st.rightOp != nil || st.err != nil {
 		return false, false
@@ -296,7 +298,8 @@ func (n *compareNode) setIN(st *evalState) (bool, bool) {
 	case n.strSet != nil:
 		left, err := (&StringOperation{}).getString(st.leftOp)
 		if err != nil {
-			return false, false
+			n.setBadLeft(st, err)
+			return false, true
 		}
 		return n.strSet.has(left), true
 	case n.intSet != nil:
@@ -307,6 +310,45 @@ func (n *compareNode) setIN(st *evalState) (bool, bool) {
 		return n.intSet.has(left), true
 	}
 	return false, false
+}
+
+// lazyDebugErr is the debug error of an IN on a packed string list whose left
+// operand has the wrong type (or is missing). The error only depends on the
+// left operand, but its rule_operand value is a copy of the whole list, so
+// the list is expanded when the error is first read through
+// Evaluator.LastDebugErr, not on every Process call. It is never exposed.
+type lazyDebugErr struct {
+	once sync.Once
+	err  *NestedError
+	set  *strSet
+}
+
+func (l *lazyDebugErr) Error() string { return l.resolve().Error() }
+
+// resolve returns the same debug error the linear scan builds: slice returns a
+// fresh []string, so it needs no further copy.
+func (l *lazyDebugErr) resolve() *NestedError {
+	l.once.Do(func() { l.err.Vals["rule_operand"] = l.set.slice() })
+	return l.err
+}
+
+// setBadLeft records the outcome of IN on a packed string list when the left
+// operand fails the string check: false, no error, and the debug error the
+// linear scan reports, with its list operand built on demand.
+func (n *compareNode) setBadLeft(st *evalState, err error) {
+	if eio, ok := err.(*ErrInvalidOperand); ok {
+		c := *eio
+		c.Val = copyOperand(c.Val)
+		c.typeObj = copyOperand(c.typeObj)
+		err = &c
+	}
+	st.debugErr = &lazyDebugErr{
+		err: newNestedError(err, "operands are not the right value type").Set(ErrVals{
+			"attr_path":           n.attrPath,
+			"object_path_operand": st.leftOp,
+		}),
+		set: n.strSet,
+	}
 }
 
 func (n *compareNode) setDebugErr(st *evalState, err error) {
@@ -610,7 +652,7 @@ func compileValue(n *compareNode, v IValueContext, src *sourceText) Operation {
 			sub = next
 		}
 		n.listOp = ints[:len(ints):len(ints)]
-		if len(ints) >= inSetMinLen && len(ints) < math.MaxUint32 {
+		if len(ints) >= inSetMinLen && uint64(len(ints)) < math.MaxUint32 {
 			n.intSet = newIntSet(n.listOp.([]int))
 		}
 		return &IntOperation{}

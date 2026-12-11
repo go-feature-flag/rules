@@ -307,3 +307,50 @@ func TestInSetConcurrent(t *testing.T) {
 		})
 	}
 }
+
+// TestInSetBadLeftDebugErr checks the debug error of IN on a long string list
+// with a left operand that cannot match. Its rule_operand is built when the
+// error is read; it must equal the visitor's, stay the same error on repeated
+// reads, and be safe to read from many goroutines.
+func TestInSetBadLeftDebugErr(t *testing.T) {
+	t.Parallel()
+	rule := "s in " + seqStrs(100)
+	for name, in := range map[string]kv{"missing": {"x": 1}, "nil": {"s": nil}, "int": {"s": 7}} {
+		in := in
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ev, err := NewEvaluator(rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, wantDebug := visitorProcess(ev.tree, in)
+			for pass := 0; pass < 2; pass++ {
+				if got, err := ev.Process(in); got || err != nil {
+					t.Fatalf("pass %d: got %v, %v; want false, nil", pass, got, err)
+				}
+			}
+			var wg sync.WaitGroup
+			errs := make([]error, 8)
+			for i := range errs {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					errs[i] = ev.LastDebugErr()
+				}(i)
+			}
+			wg.Wait()
+			for _, got := range errs {
+				if got != errs[0] || errString(got) != errString(wantDebug) {
+					t.Fatalf("debug error %q (same value %v), want %q", errString(got), got == errs[0], errString(wantDebug))
+				}
+			}
+			ne, ok := errs[0].(*NestedError)
+			if !ok {
+				t.Fatalf("debug error is %T, want *NestedError", errs[0])
+			}
+			if list, ok := ne.Vals["rule_operand"].([]string); !ok || len(list) != 100 || list[99] != "u99" {
+				t.Fatalf("rule_operand = %v", ne.Vals["rule_operand"])
+			}
+		})
+	}
+}

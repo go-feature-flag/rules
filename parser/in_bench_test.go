@@ -78,3 +78,35 @@ func BenchmarkInCompile(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkInBadLeft measures IN when the left operand cannot be looked up:
+// the attribute is missing or nil, or has a type the list cannot match. The
+// result is false with a debug error that is not read, as for a rule that
+// targets an attribute the caller did not send.
+func BenchmarkInBadLeft(b *testing.B) {
+	for _, kind := range []string{"str", "int"} {
+		for _, n := range []int{1000, 300000} {
+			ev := newBenchEvaluator(b, "x in "+inBenchList(kind, n))
+			wrong := interface{}(1.5)
+			if kind == "int" {
+				wrong = "text"
+			}
+			for _, c := range []struct {
+				name  string
+				input map[string]interface{}
+			}{
+				{"missing", map[string]interface{}{"y": 1}},
+				{"nil", map[string]interface{}{"x": nil}},
+				{"wrongtype", map[string]interface{}{"x": wrong}},
+			} {
+				ev.Process(c.input) // compile
+				b.Run(fmt.Sprintf("%s/%s/n=%d", kind, c.name, n), func(b *testing.B) {
+					b.ReportAllocs()
+					for i := 0; i < b.N; i++ {
+						ev.Process(c.input)
+					}
+				})
+			}
+		}
+	}
+}
