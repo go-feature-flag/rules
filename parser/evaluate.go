@@ -82,6 +82,9 @@ func (e *Evaluator) Reset() error {
 
 func (e *Evaluator) LastDebugErr() error {
 	if p := e.lastDebugErr.Load(); p != nil {
+		if l, ok := (*p).(*lazyDebugErr); ok {
+			return l.resolve()
+		}
 		return *p
 	}
 	return nil
